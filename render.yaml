@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: kundli-sahi-hai-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: REQUIRE_KEY_ON_PREVIEW
+        value: "false"
+      - key: ALLOWED_ORIGINS
+        value: "https://kundlisahihai.com,https://www.kundlisahihai.com,https://kundlisahihai.in,http://localhost:3000"
