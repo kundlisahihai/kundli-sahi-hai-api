@@ -40,6 +40,7 @@ from jyotish_engine import (
     varga_longitude,
 )
 from kundali_excel_generator_hi import build_hindi_workbook
+from commerce_routes import commerce_router
 
 SIGNS_HI = [
     "मेष", "वृषभ", "मिथुन", "कर्क", "सिंह", "कन्या",
@@ -73,6 +74,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(commerce_router)
 
 
 
@@ -158,7 +161,7 @@ def health_check():
         "status": "ok",
         "service": "Kundli Sahi Hai Vedic Jyotish API",
         "ayanamsa": "Sidereal Lahiri (Swiss Ephemeris)",
-        "endpoints": ["/api/preview", "/api/full-kundali", "/api/full-kundali/excel"],
+        "endpoints": ["/api/preview", "/api/full-kundali", "/api/full-kundali/excel", "/api/catalog", "/api/pricing/quote", "/api/orders/create", "/api/orders/verify-payment"],
     }
 
 
