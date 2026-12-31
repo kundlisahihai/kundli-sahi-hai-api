@@ -2,26 +2,35 @@
 Kundli Sahi Hai — Unified Vedic Jyotish Cloud API (FastAPI)
 Single Source of Astronomical Truth (pyswisseph, Sidereal Lahiri) for:
   1. Website + PWA (kundlisahihai.com)  -> POST /api/preview (fast, ₹0 AI cost)
-  2. n8n Workflow A (WhatsApp & Paid)   -> POST /api/full-kundali (5-tab Hindi Excel + AI JSON)
+  2. n8n Workflow A & Report Workflow   -> POST /api/full-kundali (5-tab Hindi Excel + 60-month AI JSON)
   3. Direct Excel Download              -> POST /api/full-kundali/excel
+  4. Branded Editable Word (.docx) Draft -> POST /api/generate-report-docx & /api/generate-report-docx/binary
 """
 from __future__ import annotations
 
 import base64
+import io
 import os
 import re
 import tempfile
+import time as _time
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 import swisseph as swe
-from collections import defaultdict
-import time as _time
+from docx import Document
+from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Inches, Mm, Pt, RGBColor
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from commerce_routes import commerce_router
 from geo_helper import parse_birth_datetime, resolve_place
 from jyotish_engine import (
     NAT_REL,
@@ -40,7 +49,6 @@ from jyotish_engine import (
     varga_longitude,
 )
 from kundali_excel_generator_hi import build_hindi_workbook
-from commerce_routes import commerce_router
 
 SIGNS_HI = [
     "मेष", "वृषभ", "मिथुन", "कर्क", "सिंह", "कन्या",
@@ -53,6 +61,35 @@ PLANET_HI = {
     "Saturn": "शनि", "Rahu": "राहु", "Ketu": "केतु",
 }
 
+# Locked Brand Constants (Kundli Sahi Hai)
+BRAND_NAME = "Kundli Sahi Hai"
+BRAND_TAGLINE = "Classical Vedic Jyotish. Zero Fear. Clear Direction."
+BRAND_PRODUCT_EN = "Sampurna Vedic Life Report"
+BRAND_PRODUCT_HI = "संपूर्ण वैदिक जीवन रिपोर्ट"
+BRAND_DESCRIPTION = (
+    "A comprehensive personalized report covering life, career, finance, "
+    "relationships, planetary periods, timing, remedies, and a 90-day action plan."
+)
+BRAND_REVIEW_LINE = "2-स्तरीय शास्त्रीय जाँच + ज्योतिषी अंजूश्री बिरला द्वारा व्यक्तिगत अंतिम समीक्षा"
+BRAND_SCOPE_LINE = "हमारे 30 प्रमुख महा-प्रश्न + 3 विशेष निजी प्रश्न (30 Master Questions + 3 Personal Questions)"
+
+# Brand Palette (Matches Sample_Report_Kundli_Sahi_Hai.pdf)
+HEX_PRIMARY = "7C1D1D"       # Deep Crimson / Maroon
+HEX_PRIMARY_DARK = "5A1212"  # Darker Maroon
+HEX_ACCENT = "B4832C"        # Classical Gold
+HEX_SURFACE = "F7EFE4"       # Warm Parchment
+HEX_SURFACE_SOFT = "FBF8F3"  # Soft Cream
+HEX_BORDER = "E2D5C3"        # Subtle Sandstone Border
+HEX_TEXT = "1F2937"          # Charcoal Body Text
+HEX_MUTED = "57534E"         # Warm Muted Gray
+
+RGB_PRIMARY = RGBColor(0x7C, 0x1D, 0x1D)
+RGB_PRIMARY_DARK = RGBColor(0x5A, 0x12, 0x12)
+RGB_ACCENT = RGBColor(0xB4, 0x83, 0x2C)
+RGB_TEXT = RGBColor(0x1F, 0x29, 0x37)
+RGB_MUTED = RGBColor(0x57, 0x53, 0x4E)
+RGB_WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+
 API_KEY = os.getenv("API_KEY", "").strip()
 REQUIRE_KEY_ON_PREVIEW = os.getenv("REQUIRE_KEY_ON_PREVIEW", "false").lower() == "true"
 ALLOWED_ORIGINS_RAW = os.getenv(
@@ -63,8 +100,12 @@ ALLOWED_ORIGINS = [o.strip() for o in ALLOWED_ORIGINS_RAW.split(",") if o.strip(
 
 app = FastAPI(
     title="Kundli Sahi Hai — Vedic Jyotish API",
-    description="Single-source Swiss Ephemeris (Sidereal Lahiri) engine powering Website preview, n8n multi-AI drafts, and 5-tab Hindi Excel workbooks.",
-    version="1.0.0",
+    description=(
+        "Single-source Swiss Ephemeris (Sidereal Lahiri) engine powering Website preview, "
+        "n8n multi-AI drafts (60-month / 5-year planner), 5-tab Hindi Excel workbooks, "
+        "and branded editable Word (.docx) Sampurna Vedic Life Reports."
+    ),
+    version="1.2.0",
 )
 
 app.add_middleware(
@@ -76,7 +117,6 @@ app.add_middleware(
 )
 
 app.include_router(commerce_router)
-
 
 
 # Lightweight per-IP sliding-window rate limiter (protects against abuse/spam)
@@ -131,6 +171,28 @@ class KundaliRequest(BaseModel):
     preferred_language: Optional[str] = Field(default="Hindi", example="Hindi")
 
 
+class ReportDocxRequest(BaseModel):
+    ticket_id: Optional[str] = Field(default=None, example="KSH-RPT-20261231-001")
+    client_name: str = Field(..., example="प्रतिनिधि जातक")
+    dob: Optional[str] = Field(default="", example="14.02.1980")
+    tob: Optional[str] = Field(default="", example="14:09")
+    place: Optional[str] = Field(default="", example="Sikar, Rajasthan")
+    report_generation_date: Optional[str] = Field(default=None, example="31.12.2026")
+    preferred_language: Optional[str] = Field(default="Hindi", example="Hindi")
+    full_report_draft: str = Field(..., description="Full Markdown draft merged from Claude Part 1 + Part 2")
+    audit_note_for_admin: Optional[str] = Field(default=None, description="Optional internal QA note from ChatGPT Auditor")
+    include_audit_page: bool = Field(
+        default=False,
+        description="When true, appends internal reviewer audit note on a clearly marked final page.",
+    )
+    report_title: Optional[str] = Field(default=BRAND_PRODUCT_EN)
+    report_title_hi: Optional[str] = Field(default=BRAND_PRODUCT_HI)
+    lagna: Optional[str] = Field(default=None, example="Mithuna (Gemini)")
+    moon_sign: Optional[str] = Field(default=None, example="Makara (Capricorn)")
+    moon_nakshatra: Optional[str] = Field(default=None, example="Shravana Pada 2")
+    current_dasha: Optional[str] = Field(default=None, example="Jupiter - Saturn - Mercury")
+
+
 def _safe_filename(text: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", text.strip()).strip("_")
     return cleaned or "Client"
@@ -160,8 +222,21 @@ def health_check():
     return {
         "status": "ok",
         "service": "Kundli Sahi Hai Vedic Jyotish API",
+        "version": "1.2.0",
+        "tagline": BRAND_TAGLINE,
         "ayanamsa": "Sidereal Lahiri (Swiss Ephemeris)",
-        "endpoints": ["/api/preview", "/api/full-kundali", "/api/full-kundali/excel", "/api/catalog", "/api/pricing/quote", "/api/orders/create", "/api/orders/verify-payment"],
+        "planner_horizon_months": 60,
+        "endpoints": [
+            "/api/preview",
+            "/api/full-kundali",
+            "/api/full-kundali/excel",
+            "/api/generate-report-docx",
+            "/api/generate-report-docx/binary",
+            "/api/catalog",
+            "/api/pricing/quote",
+            "/api/orders/create",
+            "/api/orders/verify-payment",
+        ],
     }
 
 
@@ -407,7 +482,6 @@ def kundali_preview(req: KundaliRequest) -> Dict[str, Any]:
             "combust": bool(v_states[p].get("combust", False)),
             "retrograde": bool(vi["retro"]),
         })
-    # Add Muntha marker directly into its Varsha house
     v_houses[muntha_house].append("Muntha")
 
     varshaphal = {
@@ -500,7 +574,11 @@ def kundali_preview(req: KundaliRequest) -> Dict[str, Any]:
 
 
 def _build_ai_brief_json(data: Dict[str, Any], req: KundaliRequest) -> Dict[str, Any]:
-    """Compact, high-signal structured JSON for Gemini (16 books), Claude & ChatGPT."""
+    """
+    Compact, high-signal structured JSON for Gemini (16 books), Claude & ChatGPT.
+    Includes full 60-month (5-year) forward planner starting from the current month
+    (plus backward-compatible 36-month alias `upcoming_3yr_planner`).
+    """
     pos = data["pos"]
     lagna_sign = pos["Lagna"]["sign"]
     d9 = data["vargas"][9]
@@ -513,7 +591,7 @@ def _build_ai_brief_json(data: Dict[str, Any], req: KundaliRequest) -> Dict[str,
     for p in PLANETS_ORDER:
         info = pos[p]
         sb = data["shadbala"].get(p, {})
-        fn_cat, fn_note = functional_nature(lagna_sign, p)
+        fn_cat, _ = functional_nature(lagna_sign, p)
         planets_brief[p] = {
             "sign": SIGNS[info["sign"]],
             "deg": _format_deg(info["deg"]),
@@ -540,8 +618,17 @@ def _build_ai_brief_json(data: Dict[str, Any], req: KundaliRequest) -> Dict[str,
         if "Absent" not in y[2] and "Not Needed" not in y[2]
     ]
 
-    # Next 36 months summary (quarterly snapshots + major changes)
-    planner_3yr = [
+    # Full 60-month (5-year) forward planner starting from current month when start_year is omitted
+    if req.start_year is None:
+        cur_ym = (now.year, now.month)
+        forward_rows = [
+            row for row in data["planner"]
+            if (row["month_dt"].year, row["month_dt"].month) >= cur_ym
+        ]
+    else:
+        forward_rows = list(data["planner"])
+
+    planner_5yr = [
         {
             "month": row["month_dt"].strftime("%Y-%m"),
             "dasha": f"{row['md']['planet']}-{row['ad']['planet']}-{row['pd']['planet']}",
@@ -551,8 +638,14 @@ def _build_ai_brief_json(data: Dict[str, Any], req: KundaliRequest) -> Dict[str,
             "sade_sati": row["sade_sati_str"],
             "double_transit": row["double_transit_str"],
         }
-        for row in data["planner"][:36]
+        for row in forward_rows[:60]
     ]
+
+    report_window = (
+        {"from": planner_5yr[0]["month"], "to": planner_5yr[-1]["month"], "months": len(planner_5yr)}
+        if planner_5yr
+        else {"from": "", "to": "", "months": 0}
+    )
 
     return {
         "client": {
@@ -589,16 +682,18 @@ def _build_ai_brief_json(data: Dict[str, Any], req: KundaliRequest) -> Dict[str,
         "sav_houses": sav_houses,
         "sav_total": sum(data["sav"]),
         "active_yogas_and_doshas": active_yogas_doshas,
-        "upcoming_3yr_planner": planner_3yr,
+        "planner_window": report_window,
+        "upcoming_5yr_planner": planner_5yr,
+        "upcoming_3yr_planner": planner_5yr[:36],
     }
 
 
 @app.post("/api/full-kundali", dependencies=[Depends(verify_api_key), Depends(rate_limit_full)])
 def full_kundali(req: KundaliRequest) -> Dict[str, Any]:
     """
-    Post-payment endpoint for n8n Workflow A.
+    Post-payment endpoint for n8n Workflow A & Sampurna Vedic Life Report Workflow.
     Returns:
-      - ai_brief_json: Compact structured Vedic Jyotish JSON for Gemini (16 books), Claude & ChatGPT
+      - ai_brief_json: Compact structured Vedic Jyotish JSON with 60-month (5-year) forward planner
       - excel_filename: Ready filename for Google Drive upload
       - excel_base64: Base64-encoded 5-tab 100% color-coded Hindi Excel workbook
     """
@@ -665,4 +760,578 @@ def full_kundali_excel_binary(req: KundaliRequest):
         content=excel_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{excel_filename}"'},
+    )
+
+
+# ==============================================================================
+# BRANDED EDITABLE WORD (.docx) DRAFT GENERATOR FOR SAMPURNA VEDIC LIFE REPORT
+# ==============================================================================
+
+def _set_run_font(run, font_name: str = "Noto Sans Devanagari", size_pt: Optional[float] = None,
+                  bold: Optional[bool] = None, italic: Optional[bool] = None,
+                  color: Optional[RGBColor] = None):
+    run.font.name = font_name
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+    rFonts.set(qn("w:ascii"), font_name)
+    rFonts.set(qn("w:hAnsi"), font_name)
+    rFonts.set(qn("w:cs"), font_name)
+    rFonts.set(qn("w:eastAsia"), font_name)
+    if size_pt is not None:
+        run.font.size = Pt(size_pt)
+    if bold is not None:
+        run.bold = bold
+    if italic is not None:
+        run.italic = italic
+    if color is not None:
+        run.font.color.rgb = color
+
+
+def _set_cell_shading(cell, hex_color: str):
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color}"/>')
+    tcPr.append(shd)
+
+
+def _set_cell_margins(cell, top: int = 90, bottom: int = 90, left: int = 130, right: int = 130):
+    tcPr = cell._tc.get_or_add_tcPr()
+    tcMar = OxmlElement("w:tcMar")
+    for side, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
+        node = OxmlElement(f"w:{side}")
+        node.set(qn("w:w"), str(val))
+        node.set(qn("w:type"), "dxa")
+        tcMar.append(node)
+    tcPr.append(tcMar)
+
+
+def _set_table_borders(table, border_color: str = HEX_BORDER, sz: str = "4"):
+    tblPr = table._tbl.tblPr
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        f'<w:top w:val="single" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:left w:val="single" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:bottom w:val="single" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:right w:val="single" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:insideH w:val="single" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'<w:insideV w:val="single" w:sz="{sz}" w:space="0" w:color="{border_color}"/>'
+        f'</w:tblBorders>'
+    )
+    tblPr.append(borders)
+
+
+def _set_cell_borders(cell, top=None, bottom=None, left=None, right=None):
+    tcPr = cell._tc.get_or_add_tcPr()
+    tcBorders = OxmlElement("w:tcBorders")
+    for side, spec in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
+        el = OxmlElement(f"w:{side}")
+        if spec is None:
+            el.set(qn("w:val"), "none")
+        else:
+            color, sz = spec
+            el.set(qn("w:val"), "single")
+            el.set(qn("w:sz"), str(sz))
+            el.set(qn("w:space"), "0")
+            el.set(qn("w:color"), color)
+        tcBorders.append(el)
+    tcPr.append(tcBorders)
+
+
+def _set_paragraph_bottom_border(paragraph, color: str = HEX_ACCENT, sz: str = "8"):
+    pPr = paragraph._p.get_or_add_pPr()
+    pBdr = parse_xml(
+        f'<w:pBdr {nsdecls("w")}>'
+        f'<w:bottom w:val="single" w:sz="{sz}" w:space="4" w:color="{color}"/>'
+        f'</w:pBdr>'
+    )
+    pPr.append(pBdr)
+
+
+def _prevent_row_split(row):
+    trPr = row._tr.get_or_add_trPr()
+    trPr.append(OxmlElement("w:cantSplit"))
+
+
+def _repeat_header_row(row):
+    trPr = row._tr.get_or_add_trPr()
+    trPr.append(OxmlElement("w:tblHeader"))
+
+
+def _add_page_number_field(paragraph, field_name: str, font_size: float = 8.5, color: RGBColor = RGB_MUTED):
+    run_begin = paragraph.add_run()
+    _set_run_font(run_begin, size_pt=font_size, color=color)
+    fld_begin = OxmlElement("w:fldChar")
+    fld_begin.set(qn("w:fldCharType"), "begin")
+    run_begin._r.append(fld_begin)
+
+    run_instr = paragraph.add_run()
+    _set_run_font(run_instr, size_pt=font_size, color=color)
+    instr = OxmlElement("w:instrText")
+    instr.set(qn("xml:space"), "preserve")
+    instr.text = f" {field_name} "
+    run_instr._r.append(instr)
+
+    run_sep = paragraph.add_run()
+    _set_run_font(run_sep, size_pt=font_size, color=color)
+    fld_sep = OxmlElement("w:fldChar")
+    fld_sep.set(qn("w:fldCharType"), "separate")
+    run_sep._r.append(fld_sep)
+
+    run_end = paragraph.add_run()
+    _set_run_font(run_end, size_pt=font_size, color=color)
+    fld_end = OxmlElement("w:fldChar")
+    fld_end.set(qn("w:fldCharType"), "end")
+    run_end._r.append(fld_end)
+
+
+_INLINE_TOKEN_RE = re.compile(r"(\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|`[^`\n]+`)")
+
+
+def _add_formatted_runs(paragraph, text: str, base_size: float = 11.0,
+                        base_color: RGBColor = RGB_TEXT, base_bold: bool = False):
+    """Parse inline **bold**, *italic*, and `code` spans cleanly into styled Word runs."""
+    pos = 0
+    for match in _INLINE_TOKEN_RE.finditer(text):
+        if match.start() > pos:
+            r = paragraph.add_run(text[pos:match.start()])
+            _set_run_font(r, size_pt=base_size, bold=base_bold, color=base_color)
+        token = match.group(0)
+        if (token.startswith("**") and token.endswith("**")) or (token.startswith("__") and token.endswith("__")):
+            r = paragraph.add_run(token[2:-2])
+            _set_run_font(r, size_pt=base_size, bold=True, color=base_color)
+        elif token.startswith("*") and token.endswith("*"):
+            r = paragraph.add_run(token[1:-1])
+            _set_run_font(r, size_pt=base_size, bold=base_bold, italic=True, color=base_color)
+        elif token.startswith("`") and token.endswith("`"):
+            r = paragraph.add_run(token[1:-1])
+            _set_run_font(r, font_name="Consolas", size_pt=max(9.5, base_size - 0.5), bold=base_bold, color=RGB_PRIMARY_DARK)
+        pos = match.end()
+    if pos < len(text):
+        r = paragraph.add_run(text[pos:])
+        _set_run_font(r, size_pt=base_size, bold=base_bold, color=base_color)
+
+
+def _add_callout_box(doc: Document, lines: List[str], border_hex: str = HEX_ACCENT, fill_hex: str = HEX_SURFACE):
+    tbl = doc.add_table(rows=1, cols=1)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    tbl.autofit = True
+    cell = tbl.cell(0, 0)
+    _set_cell_shading(cell, fill_hex)
+    _set_cell_margins(cell, top=110, bottom=110, left=180, right=160)
+    _set_cell_borders(
+        cell,
+        top=(HEX_BORDER, 4),
+        bottom=(HEX_BORDER, 4),
+        right=(HEX_BORDER, 4),
+        left=(border_hex, 24),
+    )
+    _prevent_row_split(tbl.rows[0])
+
+    first = True
+    for raw_line in lines:
+        p = cell.paragraphs[0] if first else cell.add_paragraph()
+        first = False
+        p.paragraph_format.space_before = Pt(2)
+        p.paragraph_format.space_after = Pt(4)
+        p.paragraph_format.line_spacing = 1.25
+        _add_formatted_runs(p, raw_line.strip(), base_size=10.5, base_color=RGB_TEXT)
+
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.space_before = Pt(0)
+    spacer.paragraph_format.space_after = Pt(4)
+
+
+def _add_markdown_table(doc: Document, table_lines: List[str]):
+    parsed_rows: List[List[str]] = []
+    for idx, line in enumerate(table_lines):
+        stripped = line.strip().strip("|")
+        cells = [c.strip() for c in stripped.split("|")]
+        # Skip markdown separator row like |---|---|
+        if idx == 1 and all(re.match(r"^:?-{2,}:?$", c.replace(" ", "")) for c in cells if c):
+            continue
+        parsed_rows.append(cells)
+
+    if not parsed_rows:
+        return
+
+    num_cols = max(len(r) for r in parsed_rows)
+    if num_cols == 0:
+        return
+
+    tbl = doc.add_table(rows=len(parsed_rows), cols=num_cols)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    tbl.autofit = True
+    _set_table_borders(tbl, HEX_BORDER, sz="4")
+
+    for r_idx, row_vals in enumerate(parsed_rows):
+        row = tbl.rows[r_idx]
+        _prevent_row_split(row)
+        is_header = (r_idx == 0)
+        if is_header:
+            _repeat_header_row(row)
+        for c_idx in range(num_cols):
+            cell = row.cells[c_idx]
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            val = row_vals[c_idx] if c_idx < len(row_vals) else ""
+            _set_cell_margins(cell, top=80, bottom=80, left=105, right=105)
+            if is_header:
+                _set_cell_shading(cell, HEX_PRIMARY)
+            elif r_idx % 2 == 1:
+                _set_cell_shading(cell, "FFFFFF")
+            else:
+                _set_cell_shading(cell, HEX_SURFACE_SOFT)
+            p = cell.paragraphs[0]
+            p.paragraph_format.space_before = Pt(1)
+            p.paragraph_format.space_after = Pt(1)
+            p.paragraph_format.line_spacing = 1.15
+            _add_formatted_runs(
+                p,
+                val,
+                base_size=10.0,
+                base_color=RGB_WHITE if is_header else RGB_TEXT,
+                base_bold=is_header,
+            )
+
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.space_before = Pt(0)
+    spacer.paragraph_format.space_after = Pt(6)
+
+
+def build_branded_report_docx(req: ReportDocxRequest) -> bytes:
+    """
+    Generates a cleanly styled, 100% editable Microsoft Word (.docx) draft
+    for the Kundli Sahi Hai — Sampurna Vedic Life Report.
+    """
+    doc = Document()
+
+    # Configure A4 page geometry
+    section = doc.sections[0]
+    section.page_width = Mm(210)
+    section.page_height = Mm(297)
+    section.top_margin = Inches(0.8)
+    section.bottom_margin = Inches(0.8)
+    section.left_margin = Inches(0.75)
+    section.right_margin = Inches(0.75)
+    section.different_first_page_header_footer = True
+
+    # Base Normal style
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Noto Sans Devanagari"
+    normal_style.font.size = Pt(11)
+    normal_style.font.color.rgb = RGB_TEXT
+
+    # Running Header (Pages 2+)
+    header = section.header
+    hp = header.paragraphs[0]
+    hp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    hp.paragraph_format.space_after = Pt(4)
+    _set_paragraph_bottom_border(hp, color=HEX_ACCENT, sz="6")
+    hr1 = hp.add_run(f"{BRAND_NAME}  |  {req.report_title or BRAND_PRODUCT_EN}  •  ")
+    _set_run_font(hr1, size_pt=8.5, bold=True, color=RGB_PRIMARY)
+    hr2 = hp.add_run(BRAND_TAGLINE)
+    _set_run_font(hr2, size_pt=8.0, italic=True, color=RGB_MUTED)
+
+    # Running Footer (Pages 2+)
+    footer = section.footer
+    fp = footer.paragraphs[0]
+    fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    fp.paragraph_format.space_before = Pt(4)
+    fr_left = fp.add_run("kundlisahihai.com  •  अंजूश्री बिरला द्वारा समीक्षित    |    पृष्ठ ")
+    _set_run_font(fr_left, size_pt=8.5, color=RGB_MUTED)
+    _add_page_number_field(fp, "PAGE", font_size=8.5, color=RGB_PRIMARY)
+    fr_mid = fp.add_run(" / ")
+    _set_run_font(fr_mid, size_pt=8.5, color=RGB_MUTED)
+    _add_page_number_field(fp, "NUMPAGES", font_size=8.5, color=RGB_PRIMARY)
+
+    # ------------------------------------------------------------------
+    # COVER PAGE
+    # ------------------------------------------------------------------
+    banner_tbl = doc.add_table(rows=1, cols=1)
+    banner_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    banner_cell = banner_tbl.cell(0, 0)
+    _set_cell_shading(banner_cell, HEX_SURFACE)
+    _set_cell_margins(banner_cell, top=180, bottom=180, left=220, right=220)
+    _set_cell_borders(
+        banner_cell,
+        top=(HEX_PRIMARY, 30),
+        bottom=(HEX_ACCENT, 14),
+        left=None,
+        right=None,
+    )
+    bp1 = banner_cell.paragraphs[0]
+    bp1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    bp1.paragraph_format.space_before = Pt(2)
+    bp1.paragraph_format.space_after = Pt(4)
+    r_brand = bp1.add_run(BRAND_NAME.upper())
+    _set_run_font(r_brand, size_pt=22, bold=True, color=RGB_PRIMARY)
+
+    bp2 = banner_cell.add_paragraph()
+    bp2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    bp2.paragraph_format.space_before = Pt(0)
+    bp2.paragraph_format.space_after = Pt(2)
+    r_tag = bp2.add_run(BRAND_TAGLINE)
+    _set_run_font(r_tag, size_pt=10.5, italic=True, color=RGB_ACCENT)
+
+    # Title Section
+    sp = doc.add_paragraph()
+    sp.paragraph_format.space_before = Pt(18)
+    sp.paragraph_format.space_after = Pt(4)
+    sp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    rt_en = sp.add_run(req.report_title or BRAND_PRODUCT_EN)
+    _set_run_font(rt_en, size_pt=21, bold=True, color=RGB_PRIMARY)
+
+    sp_hi = doc.add_paragraph()
+    sp_hi.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    sp_hi.paragraph_format.space_before = Pt(0)
+    sp_hi.paragraph_format.space_after = Pt(10)
+    rt_hi = sp_hi.add_run(req.report_title_hi or BRAND_PRODUCT_HI)
+    _set_run_font(rt_hi, size_pt=16, bold=True, color=RGB_PRIMARY_DARK)
+
+    sp_desc = doc.add_paragraph()
+    sp_desc.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    sp_desc.paragraph_format.space_before = Pt(0)
+    sp_desc.paragraph_format.space_after = Pt(10)
+    sp_desc.paragraph_format.left_indent = Inches(0.35)
+    sp_desc.paragraph_format.right_indent = Inches(0.35)
+    rt_desc = sp_desc.add_run(BRAND_DESCRIPTION)
+    _set_run_font(rt_desc, size_pt=10.5, italic=True, color=RGB_MUTED)
+
+    # Fixed 30+3 Scope Strip
+    scope_tbl = doc.add_table(rows=1, cols=1)
+    scope_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    sc_cell = scope_tbl.cell(0, 0)
+    _set_cell_shading(sc_cell, HEX_PRIMARY)
+    _set_cell_margins(sc_cell, top=90, bottom=90, left=160, right=160)
+    sc_p = sc_cell.paragraphs[0]
+    sc_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    sc_r = sc_p.add_run(BRAND_SCOPE_LINE)
+    _set_run_font(sc_r, size_pt=10.0, bold=True, color=RGB_WHITE)
+
+    sp_gap = doc.add_paragraph()
+    sp_gap.paragraph_format.space_before = Pt(14)
+    sp_gap.paragraph_format.space_after = Pt(4)
+
+    # Client & Chart Details Card
+    gen_date = req.report_generation_date or datetime.now().strftime("%d.%m.%Y")
+    dob_tob = " • ".join([v for v in [req.dob or "", req.tob or ""] if v.strip()]) or "—"
+    meta_rows = [
+        ("जातक का नाम / Client Name", req.client_name),
+        ("जन्म तिथि व समय / Birth Date & Time", dob_tob),
+        ("जन्म स्थान / Birth Place", req.place or "—"),
+        ("रिपोर्ट तिथि / Report Date", gen_date),
+        ("संदर्भ संख्या / Reference ID", req.ticket_id or "—"),
+    ]
+    if req.lagna:
+        meta_rows.append(("लग्न / Ascendant", req.lagna))
+    if req.moon_sign or req.moon_nakshatra:
+        moon_val = " • ".join([v for v in [req.moon_sign or "", req.moon_nakshatra or ""] if v.strip()])
+        meta_rows.append(("चंद्र राशि व नक्षत्र / Moon & Nakshatra", moon_val))
+    if req.current_dasha:
+        meta_rows.append(("वर्तमान दशा / Current Dasha", req.current_dasha))
+
+    meta_tbl = doc.add_table(rows=len(meta_rows), cols=2)
+    meta_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borders(meta_tbl, HEX_BORDER, sz="4")
+    for idx, (label, val) in enumerate(meta_rows):
+        row = meta_tbl.rows[idx]
+        _prevent_row_split(row)
+        c0, c1 = row.cells[0], row.cells[1]
+        c0.width = Inches(2.5)
+        c1.width = Inches(4.2)
+        _set_cell_shading(c0, HEX_SURFACE)
+        _set_cell_shading(c1, HEX_SURFACE_SOFT if idx % 2 == 0 else "FFFFFF")
+        _set_cell_margins(c0, top=95, bottom=95, left=140, right=120)
+        _set_cell_margins(c1, top=95, bottom=95, left=140, right=120)
+
+        p0 = c0.paragraphs[0]
+        p0.paragraph_format.space_before = Pt(1)
+        p0.paragraph_format.space_after = Pt(1)
+        r0 = p0.add_run(label)
+        _set_run_font(r0, size_pt=10.0, bold=True, color=RGB_PRIMARY_DARK)
+
+        p1 = c1.paragraphs[0]
+        p1.paragraph_format.space_before = Pt(1)
+        p1.paragraph_format.space_after = Pt(1)
+        r1 = p1.add_run(val)
+        _set_run_font(r1, size_pt=10.5, bold=(idx == 0), color=RGB_TEXT)
+
+    # Bottom Verification Assurance Box on Cover Page
+    sp_bot = doc.add_paragraph()
+    sp_bot.paragraph_format.space_before = Pt(22)
+    sp_bot.paragraph_format.space_after = Pt(6)
+
+    _add_callout_box(
+        doc,
+        [
+            f"**गुणवत्ता एवं समीक्षा प्रमाणन:** {BRAND_REVIEW_LINE}",
+            "**एडिटेबल ड्राफ्ट नोट:** यह Microsoft Word (.docx) ड्राफ्ट समीक्षा हेतु तैयार किया गया है। अंतिम स्वीकृति के उपरांत इसे लॉक्ड PDF के रूप में प्रेषित किया जाएगा।",
+            "kundlisahihai.com  •  अहमदाबाद, भारत",
+        ],
+        border_hex=HEX_PRIMARY,
+        fill_hex=HEX_SURFACE_SOFT,
+    )
+
+    doc.add_page_break()
+
+    # ------------------------------------------------------------------
+    # BODY CONTENT (MARKDOWN -> BRANDED EDITABLE DOCX)
+    # ------------------------------------------------------------------
+    lines = req.full_report_draft.replace("\r\n", "\n").split("\n")
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        # Blank line
+        if not stripped:
+            i += 1
+            continue
+
+        # Horizontal rule
+        if re.match(r"^[-*_]{3,}$", stripped):
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(8)
+            _set_paragraph_bottom_border(p, color=HEX_BORDER, sz="6")
+            i += 1
+            continue
+
+        # Markdown Table block
+        if stripped.startswith("|") and "|" in stripped[1:]:
+            tbl_lines: List[str] = []
+            while i < n and lines[i].strip().startswith("|"):
+                tbl_lines.append(lines[i])
+                i += 1
+            _add_markdown_table(doc, tbl_lines)
+            continue
+
+        # Blockquote / Callout block
+        if stripped.startswith(">"):
+            quote_lines: List[str] = []
+            while i < n and lines[i].strip().startswith(">"):
+                quote_lines.append(re.sub(r"^>\s?", "", lines[i].strip()))
+                i += 1
+            _add_callout_box(doc, quote_lines)
+            continue
+
+        # Headings (#, ##, ###, ####)
+        h_match = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if h_match:
+            level = len(h_match.group(1))
+            title_text = h_match.group(2).strip()
+            p = doc.add_paragraph()
+            p.paragraph_format.keep_with_next = True
+            if level == 1:
+                p.paragraph_format.space_before = Pt(14)
+                p.paragraph_format.space_after = Pt(6)
+                _set_paragraph_bottom_border(p, color=HEX_ACCENT, sz="10")
+                _add_formatted_runs(p, title_text, base_size=16.0, base_color=RGB_PRIMARY, base_bold=True)
+            elif level == 2:
+                p.paragraph_format.space_before = Pt(13)
+                p.paragraph_format.space_after = Pt(5)
+                _set_paragraph_bottom_border(p, color=HEX_ACCENT, sz="6")
+                _add_formatted_runs(p, title_text, base_size=14.0, base_color=RGB_PRIMARY, base_bold=True)
+            elif level == 3:
+                p.paragraph_format.space_before = Pt(10)
+                p.paragraph_format.space_after = Pt(4)
+                _add_formatted_runs(p, title_text, base_size=12.0, base_color=RGB_PRIMARY_DARK, base_bold=True)
+            else:
+                p.paragraph_format.space_before = Pt(8)
+                p.paragraph_format.space_after = Pt(3)
+                _add_formatted_runs(p, title_text, base_size=11.0, base_color=RGB_ACCENT, base_bold=True)
+            i += 1
+            continue
+
+        # Unordered bullet list
+        b_match = re.match(r"^[-*•]\s+(.+)$", stripped)
+        if b_match:
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Inches(0.28)
+            p.paragraph_format.first_line_indent = Inches(-0.16)
+            p.paragraph_format.space_before = Pt(2)
+            p.paragraph_format.space_after = Pt(4)
+            p.paragraph_format.line_spacing = 1.28
+            rb = p.add_run("•  ")
+            _set_run_font(rb, size_pt=11.0, bold=True, color=RGB_ACCENT)
+            _add_formatted_runs(p, b_match.group(1).strip(), base_size=11.0, base_color=RGB_TEXT)
+            i += 1
+            continue
+
+        # Numbered list
+        num_match = re.match(r"^(\d+[.)])\s+(.+)$", stripped)
+        if num_match:
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Inches(0.32)
+            p.paragraph_format.first_line_indent = Inches(-0.22)
+            p.paragraph_format.space_before = Pt(2)
+            p.paragraph_format.space_after = Pt(4)
+            p.paragraph_format.line_spacing = 1.28
+            rn = p.add_run(f"{num_match.group(1)} ")
+            _set_run_font(rn, size_pt=11.0, bold=True, color=RGB_PRIMARY)
+            _add_formatted_runs(p, num_match.group(2).strip(), base_size=11.0, base_color=RGB_TEXT)
+            i += 1
+            continue
+
+        # Standard paragraph
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(2)
+        p.paragraph_format.space_after = Pt(6)
+        p.paragraph_format.line_spacing = 1.32
+        _add_formatted_runs(p, stripped, base_size=11.0, base_color=RGB_TEXT)
+        i += 1
+
+    # ------------------------------------------------------------------
+    # OPTIONAL INTERNAL ADMIN AUDIT PAGE (OFF BY DEFAULT)
+    # ------------------------------------------------------------------
+    if req.include_audit_page and req.audit_note_for_admin:
+        doc.add_page_break()
+        ap = doc.add_paragraph()
+        ap.paragraph_format.space_before = Pt(6)
+        ap.paragraph_format.space_after = Pt(8)
+        _set_paragraph_bottom_border(ap, color=HEX_PRIMARY, sz="8")
+        ar = ap.add_run("आंतरिक गुणवत्ता जाँच नोट (केवल एडमिन समीक्षा हेतु — PDF बनाने से पहले हटा दें)")
+        _set_run_font(ar, size_pt=13.0, bold=True, color=RGB_PRIMARY)
+
+        audit_lines = [ln.strip() for ln in req.audit_note_for_admin.replace("\r\n", "\n").split("\n") if ln.strip()]
+        _add_callout_box(doc, audit_lines, border_hex=HEX_PRIMARY, fill_hex=HEX_SURFACE)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+@app.post("/api/generate-report-docx", dependencies=[Depends(verify_api_key), Depends(rate_limit_full)])
+def generate_report_docx_json(req: ReportDocxRequest) -> Dict[str, Any]:
+    """
+    Generates a branded editable Word (.docx) draft for Anjushree Birla's review in Google Drive.
+    Returns base64-encoded .docx + filename for n8n workflows.
+    """
+    docx_bytes = build_branded_report_docx(req)
+    prefix = f"{_safe_filename(req.ticket_id)}_" if req.ticket_id else ""
+    docx_filename = f"{prefix}{_safe_filename(req.client_name)}_Sampurna_Vedic_Life_Report_Draft.docx"
+
+    return {
+        "status": "ok",
+        "docx_filename": docx_filename,
+        "docx_mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx_size_bytes": len(docx_bytes),
+        "docx_base64": base64.b64encode(docx_bytes).decode("ascii"),
+    }
+
+
+@app.post("/api/generate-report-docx/binary", dependencies=[Depends(verify_api_key), Depends(rate_limit_full)])
+def generate_report_docx_binary(req: ReportDocxRequest):
+    """Returns the branded editable Word (.docx) report draft directly as a binary download."""
+    docx_bytes = build_branded_report_docx(req)
+    prefix = f"{_safe_filename(req.ticket_id)}_" if req.ticket_id else ""
+    docx_filename = f"{prefix}{_safe_filename(req.client_name)}_Sampurna_Vedic_Life_Report_Draft.docx"
+
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{docx_filename}"'},
     )

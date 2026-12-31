@@ -1,16 +1,33 @@
-# Kundli Sahi Hai — Website + PWA Deployment Guide (₹0 Hosting)
+# Kundli Sahi Hai — Vedic Jyotish Cloud API
 
-## 1. config.js में Supabase Public Key डालें (वैकल्पिक लेकिन अनुशंसित)
-1. Supabase Dashboard -> **Project Settings** -> **API** खोलें।
-2. **Project API Keys** में से केवल **`anon` / `publishable`** key कॉपी करें (`service_role` कभी न डालें)।
-3. `config.js` में `SUPABASE_ANON_KEY: ""` के अंदर पेस्ट करके सेव करें।
+Single-source Swiss Ephemeris (`pyswisseph`, Sidereal Lahiri) FastAPI service powering:
+- **Website + PWA (`kundlisahihai.com`)**: `POST /api/preview` (fast free Kundali & Dasha preview)
+- **n8n Workflow A**: `POST /api/full-kundali` (5-tab 100% color-coded Hindi `.xlsx` in Base64 + enriched AI JSON)
+- **Direct Excel Download**: `POST /api/full-kundali/excel`
 
-## 2. GitHub पर अपलोड करें
-1. GitHub (`kundlisahihai`) पर नया रिपॉजिटरी बनाएँ: `kundlisahihai-website`
-2. इस फ़ोल्डर की सभी फ़ाइलें (`index.html`, `config.js`, `manifest.json`, `sw.js`, `icon.svg`) अपलोड करें।
+## Quick Deploy on Render.com (2–3 Minutes)
+1. Unzip this folder on your computer.
+2. Create a **Private** repository on [GitHub](https://github.com/new) named `kundli-sahi-hai-api` and upload all files from this folder.
+3. Log in to [Render.com](https://dashboard.render.com) (using GitHub) → click **New +** → **Blueprint** (or **Web Service**).
+4. Select `kundli-sahi-hai-api` → Render automatically detects `render.yaml` / `Dockerfile` and generates a secure `API_KEY`.
+5. Click **Apply / Deploy** and wait 2–3 minutes until status shows **Live**.
+6. Copy your live URL (e.g. `https://kundli-sahi-hai-api.onrender.com`) and your `API_KEY` (from Render → **Environment** tab).
 
-## 3. Render Static Site पर ₹0 में लाइव करें
-1. [dashboard.render.com](https://dashboard.render.com) -> **New +** -> **Static Site**।
-2. `kundlisahihai-website` चुनें।
-3. **Publish Directory** में `.` (डॉट) लिखें और **Create Static Site** दबाएँ।
-4. लाइव होने पर Settings -> **Custom Domains** में `kundlisahihai.com` जोड़ें।
+## Quick Test
+- Open `https://<your-render-url>/health` in your browser → should return `{"status": "ok", ...}`.
+- Open `https://<your-render-url>/docs` in your browser → interactive Swagger UI to test `/api/preview` and `/api/full-kundali`.
+
+## Sample JSON Body (for n8n HTTP Request Node)
+```json
+{
+  "ticket_id": "KSH-20261230-001",
+  "name": "Jaykishan Birla",
+  "dob": "14 Feb 1980",
+  "tob": "02:09:30 PM",
+  "place": "Sikar, Rajasthan",
+  "preferred_language": "Hindi",
+  "question": "मेरा अगला 2 साल करियर कैसा रहेगा?"
+}
+```
+Header for `/api/full-kundali`:
+- `x-api-key`: `<your-API_KEY-from-Render>`
