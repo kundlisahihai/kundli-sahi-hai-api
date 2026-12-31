@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py geo_helper.py jyotish_engine.py kundali_excel_generator_hi.py ./
+COPY *.py ./
 
 ENV PORT=8000
 EXPOSE 8000
