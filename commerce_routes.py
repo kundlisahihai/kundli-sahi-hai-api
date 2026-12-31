@@ -66,11 +66,14 @@ def _sb_headers() -> Dict[str, str]:
             status_code=503,
             detail="Server payment/catalog configuration pending (SUPABASE_SERVICE_ROLE_KEY).",
         )
-    return {
+    headers = {
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
         "Content-Type": "application/json",
     }
+    # Legacy JWT service_role keys need Authorization: Bearer; new sb_secret_ keys use apikey only
+    if not SUPABASE_SERVICE_ROLE_KEY.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
+    return headers
 
 
 def normalize_indian_mobile(raw: str) -> str:
